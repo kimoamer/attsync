@@ -71,6 +71,8 @@ class TestUpdateIntegration(TestCase):
                                                             status, shift, employee):
         f.db.get_value.return_value = "ATT-1"
         f.get_doc.return_value = self.doc
+        f.get_hooks.return_value = []
+        f.get_installed_apps.return_value = ["frappe", "attsync"]
         f._dict.side_effect = lambda data: data
         order = []
         period.side_effect = lambda *a: order.append("guard")
@@ -93,6 +95,8 @@ class TestUpdateIntegration(TestCase):
     def test_closed_period_has_no_mutation(self, f, integrate, period, shift, employee):
         f.db.get_value.return_value = "ATT-1"
         f.get_doc.return_value = self.doc
+        f.get_hooks.return_value = []
+        f.get_installed_apps.return_value = ["frappe", "attsync"]
         with self.assertRaisesRegex(ValueError, "closed"):
             api._create_or_update_attendance(self.record)
         self.doc.set.assert_not_called()

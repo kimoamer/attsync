@@ -374,6 +374,21 @@ def _require_open_period(employee, attendance_date):
             frappe.throw("Attendance period is closed by a submitted Salary Slip. Review the correction with HR.")
 
 
+def _normalize_source(employee, attendance_date, shift_hint, record):
+    """HRIS is the only policy owner when installed; standalone keeps its API."""
+    methods = frappe.get_hooks("attsync_attendance_source_normalizer") or []
+    if not methods:
+        if "hris" in frappe.get_installed_apps():
+            frappe.throw("Upgrade HRIS with AttSync: shared attendance source normalizer is required.")
+        return None
+    if len(methods) != 1:
+        frappe.throw("Exactly one attendance source normalizer must be configured.")
+    result = frappe.get_attr(methods[0])(employee, attendance_date, shift_hint, record)
+    if not isinstance(result, dict) or not result:
+        frappe.throw("Attendance source normalizer returned no valid result.")
+    return result
+
+
 def _create_or_update_attendance(record: dict, request_id: str | None = None, request_scope=None) -> dict:
     employee_number = record.get("employeeNo")
     attendance_date = record.get("workDate")
@@ -416,27 +431,8 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None, re
     clock_out = record.get("clockOut")
     exception = record.get("exception")
 
-    if not existing_attendance:
-        if (
-            _is_holiday_for_employee(employee, attendance_date, shift_type)
-            and not clock_in
-            and not clock_out
-            and not exception
-        ):
-            return {
-                "status": "skipped",
-                "reason": "Holiday with no check-in/out",
-                "employee": employee,
-                "recordId": record_id,
-            }
-
-        attendance = frappe.new_doc("Attendance")
-        attendance.employee = employee
-        attendance.attendance_date = attendance_date
-        if request_scope:
-            attendance.company = request_scope["company"]
-        status = "created"
-    else:
+    attendance = None
+    if existing_attendance:
         attendance = frappe.get_doc("Attendance", existing_attendance, for_update=True)
         attendance.check_permission("write")
         if attendance.docstatus == 2:
@@ -447,13 +443,8 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None, re
         existing_record_id = None
         if attendance.meta.has_field("atsync_record_id"):
             existing_record_id = attendance.get("atsync_record_id")
-
         owned_by_attsync = bool(record_id and existing_record_id and existing_record_id == record_id)
-        if _should_protect_existing_attendance(
-            existing_status,
-            owned_by_attsync,
-            attendance.get("leave_application"),
-        ):
+        if _should_protect_existing_attendance(existing_status, owned_by_attsync, attendance.get("leave_application")):
             return {
                 "status": "skipped",
                 "reason": f"Existing attendance status is protected: {existing_status or 'Unknown'}",
@@ -462,17 +453,52 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None, re
                 "existingStatus": existing_status,
                 "recordId": record_id,
             }
-
-        status = "updated"
-        # A payload lacking a shift must not erase or bypass the existing shift.
         shift_type = shift_type or attendance.get("shift")
 
-    # Check before setting any field or invoking financial policy hooks. A
-    # blocked row is reported as failed by the existing per-record savepoint
-    # handler; it is never counted as a successful correction.
+    normalized = _normalize_source(employee, attendance_date, shift_type, record)
+    skip_reason = normalized.get("skip_reason") if normalized else None
+    if skip_reason:
+        # A no-punch holiday may not silently erase prior worked attendance.
+        # Flag it for HR review rather than reporting a successful correction.
+        if attendance is not None and skip_reason == "Holiday with no check-in/out" and (
+            attendance.get("in_time") or attendance.get("out_time")
+        ):
+            skip_reason = "Existing attendance requires review: Holiday with no check-in/out"
+        return {
+            "status": "skipped",
+            "reason": skip_reason,
+            "employee": employee,
+            "recordId": record_id,
+        }
+
+    if normalized is None and not existing_attendance and (
+        _is_holiday_for_employee(employee, attendance_date, shift_type)
+        and not clock_in and not clock_out and not exception
+    ):
+        return {
+            "status": "skipped",
+            "reason": "Holiday with no check-in/out",
+            "employee": employee,
+            "recordId": record_id,
+        }
+
+    # No document or financial effect is created or changed before the guard.
     _require_open_period(employee, attendance_date)
-    base_status = _derive_status(record, employee, shift_type)
-    attendance_indicators = _get_attendance_indicators(record)
+    if normalized is not None:
+        shift_type = normalized["shift_type"]
+        base_status = normalized["base_status"]
+        attendance_indicators = normalized["indicators"]
+    else:
+        base_status = _derive_status(record, employee, shift_type)
+        attendance_indicators = _get_attendance_indicators(record)
+
+    status = "updated" if attendance is not None else "created"
+    if attendance is None:
+        attendance = frappe.new_doc("Attendance")
+        attendance.employee = employee
+        attendance.attendance_date = attendance_date
+        if request_scope:
+            attendance.company = request_scope["company"]
 
     _set_if_field(attendance, "status", base_status)
     _set_if_field(attendance, "shift", shift_type)
@@ -495,7 +521,16 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None, re
     _set_if_field(attendance, "in_status", attendance_indicators["in_status"], allow_empty=True)
     _set_if_field(attendance, "out_status", attendance_indicators["out_status"], allow_empty=True)
     _set_if_field(attendance, "exception", exception, allow_empty=True)
-    _set_if_field(attendance, "overtime_in_minutes", _get_overtime_minutes(record))
+    if normalized is not None:
+        for fieldname in ("working_hours", "before_shift_in_minutes", "after_shift_in_minutes"):
+            _set_if_field(attendance, fieldname, normalized[fieldname], allow_empty=True)
+        _set_if_field(
+            attendance, "overtime_in_minutes",
+            normalized["before_shift_in_minutes"] + normalized["after_shift_in_minutes"],
+            allow_empty=True,
+        )
+    else:
+        _set_if_field(attendance, "overtime_in_minutes", _get_overtime_minutes(record))
     _set_if_field(attendance, "atsync_record_id", record_id)
 
     integration_context = frappe._dict(
@@ -507,6 +542,7 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None, re
             **attendance_indicators,
             "request_id": request_id,
             "record": record,
+            "normalized_source": normalized,
         }
     )
 
@@ -707,7 +743,7 @@ def _is_successful_record_result(result: dict) -> bool:
 
     reason = result.get("reason") or ""
     return (
-        reason == "Holiday with no check-in/out"
+        reason in {"Holiday with no check-in/out", "Employee exempt from punching"}
         or reason.startswith("Existing attendance status is protected:")
     )
 

@@ -169,6 +169,8 @@ class TestCancelledAttendanceRecovery(TestCase):
         self, _shift, _indicators, _derive, _holiday, frappe_mock, _employee, _period
     ):
         frappe_mock.db.get_value.return_value = None
+        frappe_mock.get_hooks.return_value = []
+        frappe_mock.get_installed_apps.return_value = ["frappe", "attsync"]
         attendance = MagicMock()
         attendance.name = "ATT-NEW"
         attendance.meta.has_field.return_value = False
