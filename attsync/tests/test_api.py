@@ -8,6 +8,8 @@ from attsync.api import (
     _should_protect_existing_attendance,
     _create_or_update_attendance,
     _get_sync_request_status,
+    get_sync_attendance_employees,
+    sync_attendance_records,
 )
 
 
@@ -205,3 +207,18 @@ class TestRequestStatusReceipt(TestCase):
         self.assertEqual(result["pendingBatches"], 1)
         self.assertEqual(result["receivedBatches"], 1)
         self.assertEqual(result["expectedBatches"], 2)
+
+
+class TestSyncEndpointsNeedPermission(TestCase):
+    @patch("attsync.api.frappe")
+    def test_no_request_is_claimed_and_nothing_is_queued_without_permission(self, frappe_mock):
+        frappe_mock.has_permission.side_effect = PermissionError
+
+        with self.assertRaises(PermissionError):
+            get_sync_attendance_employees()
+        with self.assertRaises(PermissionError):
+            sync_attendance_records({"records": [{"employeeNo": "1", "workDate": "2026-01-01"}]})
+
+        frappe_mock.has_permission.assert_called_with("Attendance Sync Request", ptype="write", throw=True)
+        frappe_mock.db.sql.assert_not_called()
+        frappe_mock.enqueue.assert_not_called()

@@ -10,6 +10,9 @@ REQUEST_BATCH_DOCTYPE = "Attendance Sync Batch"
 
 @frappe.whitelist(methods=["GET"])
 def get_sync_attendance_employees() -> dict:
+    # Attendance is written with ignore_permissions, so the right to run a sync is checked
+    # here: whoever may edit a sync request (System Manager and HR Manager by default).
+    frappe.has_permission(REQUEST_DOCTYPE, ptype="write", throw=True)
     sync_request = _claim_next_sync_request()
     if not sync_request:
         frappe.response.update({"employeeNumbers": [], "dateRanges": []})
@@ -47,6 +50,7 @@ def get_sync_attendance_employees() -> dict:
 
 @frappe.whitelist(methods=["POST"])
 def sync_attendance_records(data: dict | str | None = None) -> dict:
+    frappe.has_permission(REQUEST_DOCTYPE, ptype="write", throw=True)
     payload = _get_payload(data)
     request_id = payload.get("requestId") or payload.get("request_id")
 
