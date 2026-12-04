@@ -352,6 +352,28 @@ def _get_payload(data: dict | str | None) -> dict:
     return frappe.local.form_dict or {}
 
 
+def _require_open_period(employee, attendance_date):
+    """Use the installed policy owner's closed-period service when available."""
+    guards = frappe.get_hooks("attsync_attendance_period_guard") or []
+    if guards:
+        for method in guards:
+            frappe.get_attr(method)(employee, attendance_date)
+        return
+
+    # A mixed-version HRIS site must not silently bypass its attendance cycle
+    # and financial reconciliation rules. Standalone AttSync remains supported.
+    if "hris" in frappe.get_installed_apps():
+        frappe.throw("Upgrade HRIS together with AttSync before synchronizing attendance.")
+    if frappe.db.exists("DocType", "Salary Slip"):
+        slip = frappe.db.get_value("Salary Slip", {
+            "employee": employee, "docstatus": 1,
+            "start_date": ["<=", attendance_date],
+            "end_date": [">=", attendance_date],
+        }, "name")
+        if slip:
+            frappe.throw("Attendance period is closed by a submitted Salary Slip. Review the correction with HR.")
+
+
 def _create_or_update_attendance(record: dict, request_id: str | None = None, request_scope=None) -> dict:
     employee_number = record.get("employeeNo")
     attendance_date = record.get("workDate")
@@ -415,8 +437,10 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None, re
             attendance.company = request_scope["company"]
         status = "created"
     else:
-        attendance = frappe.get_doc("Attendance", existing_attendance)
+        attendance = frappe.get_doc("Attendance", existing_attendance, for_update=True)
         attendance.check_permission("write")
+        if attendance.docstatus == 2:
+            frappe.throw("Attendance was cancelled during sync; retry the record.")
         if request_scope and attendance.company != request_scope["company"]:
             frappe.throw("Existing Attendance belongs to another company")
         existing_status = (attendance.status or "").strip()
@@ -440,7 +464,13 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None, re
             }
 
         status = "updated"
+        # A payload lacking a shift must not erase or bypass the existing shift.
+        shift_type = shift_type or attendance.get("shift")
 
+    # Check before setting any field or invoking financial policy hooks. A
+    # blocked row is reported as failed by the existing per-record savepoint
+    # handler; it is never counted as a successful correction.
+    _require_open_period(employee, attendance_date)
     base_status = _derive_status(record, employee, shift_type)
     attendance_indicators = _get_attendance_indicators(record)
 
@@ -464,7 +494,7 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None, re
     )
     _set_if_field(attendance, "in_status", attendance_indicators["in_status"], allow_empty=True)
     _set_if_field(attendance, "out_status", attendance_indicators["out_status"], allow_empty=True)
-    _set_if_field(attendance, "exception", exception)
+    _set_if_field(attendance, "exception", exception, allow_empty=True)
     _set_if_field(attendance, "overtime_in_minutes", _get_overtime_minutes(record))
     _set_if_field(attendance, "atsync_record_id", record_id)
 
@@ -489,9 +519,11 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None, re
         attendance.submit()
         _run_attendance_integrations(attendance, integration_context, "after_submit")
     else:
+        _run_attendance_integrations(attendance, integration_context, "before_update")
         if attendance.docstatus == 1:
             attendance.flags.ignore_validate_update_after_submit = True
         attendance.save()
+        _run_attendance_integrations(attendance, integration_context, "after_update")
 
     return {
         "status": status,
@@ -836,12 +868,12 @@ def _get_time_value(value):
 
 
 def _get_overtime_minutes(record: dict) -> int | None:
-    return (
-        record.get("overtimeMinutes")
-        or record.get("overtime_minutes")
-        or record.get("overtime_in_minutes")
-        or record.get("overtimeInMinutes")
-    )
+    # Zero is an explicit correction, not a missing value. Preserve alias order.
+    for key in ("overtimeMinutes", "overtime_minutes", "overtime_in_minutes", "overtimeInMinutes"):
+        value = record.get(key)
+        if value not in (None, ""):
+            return value
+    return None
 
 
 def _get_shift_type(record: dict) -> str | None:

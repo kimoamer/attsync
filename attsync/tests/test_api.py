@@ -154,6 +154,7 @@ class TestAttendanceIndicators(TestCase):
 
 
 class TestCancelledAttendanceRecovery(TestCase):
+    @patch("attsync.api._require_open_period")
     @patch("attsync.api._get_employee_by_number", return_value="EMP-001")
     @patch("attsync.api.frappe")
     @patch("attsync.api._is_holiday_for_employee", return_value=False)
@@ -165,7 +166,7 @@ class TestCancelledAttendanceRecovery(TestCase):
     })
     @patch("attsync.api._get_shift_type", return_value=None)
     def test_lookup_excludes_cancelled_document(
-        self, _shift, _indicators, _derive, _holiday, frappe_mock, _employee
+        self, _shift, _indicators, _derive, _holiday, frappe_mock, _employee, _period
     ):
         frappe_mock.db.get_value.return_value = None
         attendance = MagicMock()

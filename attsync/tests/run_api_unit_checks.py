@@ -27,7 +27,8 @@ module("erpnext.setup.doctype.employee.employee").get_holiday_list_for_employee 
 module("erpnext.setup.doctype.holiday_list.holiday_list").is_holiday = lambda *a: False
 
 suite = unittest.TestSuite()
-for name in ("attsync.tests.test_api", "attsync.tests.test_sync_security"):
+for name in ("attsync.tests.test_api", "attsync.tests.test_sync_security",
+             "attsync.tests.test_attendance_integration"):
     suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(importlib.import_module(name)))
 result = unittest.TextTestRunner(verbosity=2).run(suite)
 raise SystemExit(not result.wasSuccessful())
