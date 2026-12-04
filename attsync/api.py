@@ -8,8 +8,54 @@ REQUEST_EMPLOYEE_DOCTYPE = "Attendance Sync Employee"
 REQUEST_BATCH_DOCTYPE = "Attendance Sync Batch"
 
 
+def _require_sync_access():
+    # Claim/status/finalize all change request state. A read-only role cannot sync.
+    frappe.has_permission(REQUEST_DOCTYPE, "write", throw=True)
+
+
+def _require_request_access(request_id):
+    request = frappe.get_doc(REQUEST_DOCTYPE, request_id)
+    request.check_permission("write")
+    frappe.has_permission("Company", "read", doc=request.company, throw=True)
+    return request
+
+
+def _request_scope(request):
+    """Resolve the approved request's employees, never a global device-ID lookup."""
+    selected = {}
+    for row in request.employees:
+        if not row.include_in_sync or not row.attendance_device_id:
+            continue
+        number = str(row.attendance_device_id)
+        if number in selected:
+            frappe.throw("Duplicate Attendance Device ID in this sync request")
+        frappe.has_permission("Employee", "read", doc=row.employee, throw=True)
+        current = frappe.db.get_value(
+            "Employee", row.employee, ["company", "attendance_device_id"], as_dict=True
+        )
+        if not current or current.company != request.company or str(current.attendance_device_id) != number:
+            frappe.throw("Selected employee or Attendance Device ID no longer matches the request")
+        selected[number] = row.employee
+    return {
+        "company": request.company,
+        "from_date": getdate(request.from_date),
+        "to_date": getdate(request.to_date),
+        "employees": selected,
+    }
+
+
+def _resolve_request_employee(scope, employee_number, attendance_date):
+    if not scope["from_date"] <= getdate(attendance_date) <= scope["to_date"]:
+        frappe.throw("Attendance date is outside the approved sync request")
+    employee = scope["employees"].get(str(employee_number))
+    if not employee:
+        frappe.throw("Employee is not selected in this sync request")
+    return employee
+
+
 @frappe.whitelist(methods=["GET"])
 def get_sync_attendance_employees() -> dict:
+    _require_sync_access()
     sync_request = _claim_next_sync_request()
     if not sync_request:
         frappe.response.update({"employeeNumbers": [], "dateRanges": []})
@@ -47,8 +93,11 @@ def get_sync_attendance_employees() -> dict:
 
 @frappe.whitelist(methods=["POST"])
 def sync_attendance_records(data: dict | str | None = None) -> dict:
+    _require_sync_access()
     payload = _get_payload(data)
     request_id = payload.get("requestId") or payload.get("request_id")
+    if request_id:
+        _require_request_access(request_id)
 
     if payload.get("statusOnly"):
         if not request_id:
@@ -156,30 +205,34 @@ def sync_attendance_records(data: dict | str | None = None) -> dict:
 
 
 def _claim_next_sync_request():
-    rows = frappe.db.sql(
-        f"""
-        select name
-        from `tab{REQUEST_DOCTYPE}`
-        where status = 'Ready'
-        order by creation asc
-        limit 1
-        for update
-        """,
-        as_dict=True,
+    # Use the permission-aware query before locking. Never claim a request from
+    # a different company simply because it is first in the global queue.
+    candidates = frappe.get_list(
+        REQUEST_DOCTYPE, filters={"status": "Ready"}, pluck="name",
+        order_by="creation asc", limit_page_length=0,
     )
-    if not rows:
-        return None
-
-    request_doc = frappe.get_doc(REQUEST_DOCTYPE, rows[0].name)
-    request_doc.status = "In Progress"
-    request_doc.claimed_at = now_datetime()
-    request_doc.last_sync_attempt = now_datetime()
-    request_doc.last_error = None
-    request_doc.flags.ignore_permissions = True
-    request_doc.save()
-
-    frappe.local.flags.commit = True
-    return request_doc
+    for name in candidates:
+        request_doc = frappe.get_doc(REQUEST_DOCTYPE, name)
+        if not frappe.has_permission(REQUEST_DOCTYPE, "write", doc=request_doc):
+            continue
+        if not frappe.has_permission("Company", "read", doc=request_doc.company):
+            continue
+        rows = frappe.db.sql(
+            f"SELECT name FROM `tab{REQUEST_DOCTYPE}` WHERE name = %s AND status = 'Ready' FOR UPDATE",
+            (name,), as_dict=True,
+        )
+        if not rows:
+            continue
+        request_doc = _require_request_access(name)
+        _request_scope(request_doc)
+        request_doc.status = "In Progress"
+        request_doc.claimed_at = now_datetime()
+        request_doc.last_sync_attempt = now_datetime()
+        request_doc.last_error = None
+        request_doc.save()
+        frappe.local.flags.commit = True
+        return request_doc
+    return None
 
 
 def _get_request_employee_rows(request_id: str) -> list:
@@ -299,7 +352,7 @@ def _get_payload(data: dict | str | None) -> dict:
     return frappe.local.form_dict or {}
 
 
-def _create_or_update_attendance(record: dict, request_id: str | None = None) -> dict:
+def _create_or_update_attendance(record: dict, request_id: str | None = None, request_scope=None) -> dict:
     employee_number = record.get("employeeNo")
     attendance_date = record.get("workDate")
     record_id = record.get("recordId")
@@ -310,7 +363,12 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None) ->
             "recordId": record_id,
         }
 
-    employee = _get_employee_by_number(employee_number)
+    if request_id:
+        if request_scope is None:
+            request_scope = _request_scope(_require_request_access(request_id))
+        employee = _resolve_request_employee(request_scope, employee_number, attendance_date)
+    else:
+        employee = _get_employee_by_number(employee_number)
     if not employee:
         return {
             "status": "skipped",
@@ -318,6 +376,10 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None) ->
             "employeeNo": employee_number,
             "recordId": record_id,
         }
+
+    # Background jobs run under the enqueuing user on Frappe v15.
+    # Check employee access again at write time (including legacy uploads).
+    frappe.has_permission("Employee", "read", doc=employee, throw=True)
 
     # Cancelled Attendance rows are historical documents, never edit targets.
     # ERPNext allows a replacement Attendance for the same day after cancellation.
@@ -349,9 +411,14 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None) ->
         attendance = frappe.new_doc("Attendance")
         attendance.employee = employee
         attendance.attendance_date = attendance_date
+        if request_scope:
+            attendance.company = request_scope["company"]
         status = "created"
     else:
         attendance = frappe.get_doc("Attendance", existing_attendance)
+        attendance.check_permission("write")
+        if request_scope and attendance.company != request_scope["company"]:
+            frappe.throw("Existing Attendance belongs to another company")
         existing_status = (attendance.status or "").strip()
         existing_record_id = None
         if attendance.meta.has_field("atsync_record_id"):
@@ -413,9 +480,10 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None) ->
         }
     )
 
-    attendance.flags.ignore_permissions = True
-
+    # Normal document create/write/submit permissions remain in force.
     if status == "created":
+        attendance.check_permission("create")
+        frappe.has_permission("Attendance", "submit", doc=attendance, throw=True)
         _run_attendance_integrations(attendance, integration_context, "before_insert")
         attendance.insert()
         attendance.submit()
@@ -441,9 +509,14 @@ def _run_attendance_integrations(attendance, context, event):
 
 
 def _get_employee_by_number(employee_number: str) -> str | None:
-    employee = frappe.db.get_value("Employee", {"attendance_device_id": employee_number}, "name")
-    if employee:
-        return employee
+    employees = frappe.get_all(
+        "Employee", filters={"attendance_device_id": employee_number},
+        pluck="name", limit_page_length=2,
+    )
+    if len(employees) > 1:
+        frappe.throw("Attendance Device ID is ambiguous; use a company-specific sync request")
+    if employees:
+        return employees[0]
     return frappe.db.get_value("Employee", {"name": employee_number}, "name")
 
 
@@ -458,12 +531,18 @@ def _process_attendance_records(payload: dict) -> dict:
 
     results = []
     try:
+        _require_sync_access()
+        request_scope = None
+        if request_id:
+            request = _require_request_access(request_id)
+            _validate_request_for_upload(request_id)
+            request_scope = _request_scope(request)
         for record in records:
             # A cancelled document or invalid record must not roll back the
             # successful attendance changes for the other 499 records.
             frappe.db.savepoint("atsync_record")
             try:
-                results.append(_create_or_update_attendance(record, request_id=request_id))
+                results.append(_create_or_update_attendance(record, request_id=request_id, request_scope=request_scope))
             except Exception as exc:
                 frappe.db.rollback(save_point="atsync_record")
                 safe_record = record if isinstance(record, dict) else {}

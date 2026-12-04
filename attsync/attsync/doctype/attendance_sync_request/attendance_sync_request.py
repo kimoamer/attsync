@@ -11,11 +11,13 @@ class AttendanceSyncRequest(Document):
 
     @frappe.whitelist()
     def fetch_employees(self):
+        self.check_permission("write")
         self._ensure_draft()
         if not self.company:
             frappe.throw("Company is required before fetching employees")
 
-        employees = frappe.get_all(
+        frappe.has_permission("Company", "read", doc=self.company, throw=True)
+        employees = frappe.get_list(
             "Employee",
             filters=[
                 ["Employee", "company", "=", self.company],
@@ -24,6 +26,7 @@ class AttendanceSyncRequest(Document):
             ],
             fields=["name", "employee_name", "attendance_device_id"],
             order_by="employee_name asc, name asc",
+            limit_page_length=0,
         )
 
         self.set("employees", [])
@@ -44,7 +47,12 @@ class AttendanceSyncRequest(Document):
 
     @frappe.whitelist()
     def mark_ready(self):
+        self.check_permission("write")
         self._ensure_draft()
+        frappe.has_permission("Company", "read", doc=self.company, throw=True)
+        from attsync.api import _request_scope
+
+        _request_scope(self)
         selected = [row for row in self.employees if row.include_in_sync and row.attendance_device_id]
         if not selected:
             frappe.throw("Select at least one employee with an Attendance Device ID")
@@ -56,6 +64,7 @@ class AttendanceSyncRequest(Document):
 
     @frappe.whitelist()
     def create_resync_request(self):
+        self.check_permission("read")
         if self.is_new():
             frappe.throw("Save this request before creating a resync request")
 
@@ -82,6 +91,7 @@ class AttendanceSyncRequest(Document):
 
     @frappe.whitelist()
     def reset_claim(self):
+        self.check_permission("write")
         if self.status != "In Progress":
             frappe.throw("Only an In Progress request can have its claim reset")
         if self.batches:
