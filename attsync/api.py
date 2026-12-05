@@ -1,3 +1,6 @@
+import hashlib
+import json
+
 import frappe
 from erpnext.setup.doctype.employee.employee import get_holiday_list_for_employee
 from erpnext.setup.doctype.holiday_list.holiday_list import is_holiday as is_holiday_in_list
@@ -51,6 +54,26 @@ def _resolve_request_employee(scope, employee_number, attendance_date):
     if not employee:
         frappe.throw("Employee is not selected in this sync request")
     return employee
+
+
+@frappe.whitelist(methods=["GET"])
+def health():
+    """Authenticated, read-only capability check; never claims a request."""
+    _require_sync_access()
+    return {"ok": True, "service": "attsync", "protocol": 2}
+
+
+def _batch_digest(records):
+    return hashlib.sha256(json.dumps(
+        records, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
+
+
+def _verify_batch_payload(batch, records):
+    if batch.payload_digest and batch.payload_digest != _batch_digest(records):
+        frappe.throw("Batch ID was already used for a different payload. Create a new resync request.")
+    if not batch.payload_digest and int(batch.records_received or 0) != len(records):
+        frappe.throw("Legacy batch ID was already used for a different record count.")
 
 
 @frappe.whitelist(methods=["GET"])
@@ -108,6 +131,8 @@ def sync_attendance_records(data: dict | str | None = None) -> dict:
         return _finalize_sync_request(payload, request_id)
 
     records = payload.get("records") or []
+    if not isinstance(records, list):
+        frappe.throw("records must be an array")
     if not records:
         return {"batchId": payload.get("batchId"), "results": []}
 
@@ -149,14 +174,14 @@ def sync_attendance_records(data: dict | str | None = None) -> dict:
         f"SELECT name FROM `tab{REQUEST_DOCTYPE}` WHERE name = %s FOR UPDATE",
         (request_id,),
     )
-    _validate_request_for_upload(request_id)
     existing_batch = frappe.db.get_value(
         REQUEST_BATCH_DOCTYPE,
         {"parent": request_id, "parenttype": REQUEST_DOCTYPE, "batch_id": batch_id},
-        ["name", "status", "job_id"],
-        as_dict=True,
+        ["name", "status", "job_id", "payload_digest", "records_received"],
+        as_dict=True, for_update=True,
     )
     if existing_batch:
+        _verify_batch_payload(existing_batch, records)
         return {
             "batchId": batch_id,
             "queued": existing_batch.status in {"Queued", "Processing"},
@@ -165,6 +190,9 @@ def sync_attendance_records(data: dict | str | None = None) -> dict:
             "duplicate": True,
         }
 
+    # A completed request still acknowledges an exact retry above, but may
+    # never accept a new batch.
+    _validate_request_for_upload(request_id)
     next_idx = frappe.db.sql(
         f"SELECT COALESCE(MAX(idx), 0) + 1 FROM `tab{REQUEST_BATCH_DOCTYPE}` "
         "WHERE parent = %s AND parenttype = %s AND parentfield = 'batches'",
@@ -180,6 +208,7 @@ def sync_attendance_records(data: dict | str | None = None) -> dict:
             "batch_id": batch_id,
             "status": "Queued",
             "records_received": len(records),
+            "payload_digest": _batch_digest(records),
         }
     )
     batch_row.db_insert()
@@ -265,7 +294,7 @@ def _finalize_sync_request(payload: dict, request_id: str | None) -> dict:
     if not frappe.db.exists(REQUEST_DOCTYPE, request_id):
         frappe.throw(f"Attendance Sync Request {request_id} does not exist")
 
-    request_doc = frappe.get_doc(REQUEST_DOCTYPE, request_id)
+    request_doc = frappe.get_doc(REQUEST_DOCTYPE, request_id, for_update=True)
 
     if request_doc.status in {"Completed", "Partial", "Failed"}:
         return {"requestId": request_id, "finalized": True, "status": request_doc.status}
@@ -593,18 +622,33 @@ def _process_attendance_records(payload: dict) -> dict:
     request_id = payload.get("requestId") or payload.get("request_id")
     batch_id = payload.get("batchId")
 
-    if request_id and batch_id:
-        _set_batch_status(request_id, batch_id, "Processing")
-        frappe.db.commit()
-
     results = []
+    authorized_batch = False
     try:
         _require_sync_access()
         request_scope = None
         if request_id:
-            request = _require_request_access(request_id)
+            _require_request_access(request_id)
+            # Serialize workers for one request, including counters and final
+            # status. No early commit: a replay cannot race the first worker.
+            frappe.get_doc(REQUEST_DOCTYPE, request_id, for_update=True)
+            if not batch_id:
+                frappe.throw("Batch ID is required")
+            batch = frappe.db.get_value(
+                REQUEST_BATCH_DOCTYPE,
+                {"parent": request_id, "parenttype": REQUEST_DOCTYPE, "batch_id": batch_id},
+                ["name", "status", "payload_digest", "records_received"],
+                as_dict=True, for_update=True,
+            )
+            if not batch:
+                frappe.throw("Attendance batch was not registered")
+            _verify_batch_payload(batch, records)
+            if batch.status in {"Completed", "Partial", "Failed"}:
+                return {"batchId": batch_id, "results": [], "duplicate": True}
             _validate_request_for_upload(request_id)
-            request_scope = _request_scope(request)
+            request_scope = _request_scope(_require_request_access(request_id))
+            authorized_batch = True
+            _set_batch_status(request_id, batch_id, "Processing")
         for record in records:
             # A cancelled document or invalid record must not roll back the
             # successful attendance changes for the other 499 records.
@@ -630,11 +674,21 @@ def _process_attendance_records(payload: dict) -> dict:
         return {"batchId": batch_id, "results": results}
     except Exception as exc:
         frappe.db.rollback()
-        if request_id and batch_id:
-            failed_employee_numbers = [record.get("employeeNo") for record in records if record.get("employeeNo")]
-            _record_batch_failure(request_id, batch_id, failed_employee_numbers, str(exc))
-            _refresh_request_status(request_id)
-            frappe.db.commit()
+        if authorized_batch:
+            # Reacquire the request after rollback; don't overwrite a terminal
+            # receipt if a concurrently retried worker finished meanwhile.
+            frappe.get_doc(REQUEST_DOCTYPE, request_id, for_update=True)
+            status = frappe.db.get_value(REQUEST_BATCH_DOCTYPE, {
+                "parent": request_id, "parenttype": REQUEST_DOCTYPE, "batch_id": batch_id,
+            }, "status", for_update=True)
+            if status in {"Queued", "Processing"}:
+                failed_employee_numbers = [
+                    record.get("employeeNo") for record in records
+                    if isinstance(record, dict) and record.get("employeeNo")
+                ]
+                _record_batch_failure(request_id, batch_id, failed_employee_numbers, str(exc))
+                _refresh_request_status(request_id)
+                frappe.db.commit()
         raise
 
 
