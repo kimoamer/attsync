@@ -1,4 +1,5 @@
 """Verify the source-normalizer boundary, without a live Frappe database."""
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 from attsync import api
@@ -63,7 +64,8 @@ class TestNormalizedWrite(TestCase):
     def test_hris_metrics_replace_client_values(self, f, legacy, integrate, period,
                                                  normalize, shift, employee):
         normalize.return_value = self.normalized
-        f.db.get_value.return_value = None
+        f.db.get_value.return_value = SimpleNamespace(name="EMP", company="A", attendance_device_id="100")
+        f.db.get_values.return_value = []
         f._dict.side_effect = lambda data: data
         attendance = f.new_doc.return_value
         attendance.meta.has_field.return_value = True
@@ -87,7 +89,8 @@ class TestNormalizedWrite(TestCase):
     @patch("attsync.api._require_open_period")
     @patch("attsync.api.frappe")
     def test_exempt_employee_no_document_or_payroll_change(self, f, period, normalize, shift, employee):
-        f.db.get_value.return_value = None
+        f.db.get_value.return_value = SimpleNamespace(name="EMP", company="A", attendance_device_id="100")
+        f.db.get_values.return_value = []
         result = api._create_or_update_attendance(self.record)
         self.assertEqual(result["reason"], "Employee exempt from punching")
         self.assertTrue(api._is_successful_record_result(result))
@@ -99,7 +102,8 @@ class TestNormalizedWrite(TestCase):
     @patch("attsync.api._normalize_source", return_value={"skip_reason": "Approved leave requires HR review"})
     @patch("attsync.api.frappe")
     def test_leave_is_not_counted_as_successful_write(self, f, normalize, shift, employee):
-        f.db.get_value.return_value = None
+        f.db.get_value.return_value = SimpleNamespace(name="EMP", company="A", attendance_device_id="100")
+        f.db.get_values.return_value = []
         result = api._create_or_update_attendance(self.record)
         self.assertFalse(api._is_successful_record_result(result))
         f.new_doc.assert_not_called()
@@ -109,7 +113,8 @@ class TestNormalizedWrite(TestCase):
     @patch("attsync.api._normalize_source", return_value={"skip_reason": "Holiday with no check-in/out"})
     @patch("attsync.api.frappe")
     def test_missing_holiday_punches_do_not_erase_prior_work(self, f, normalize, shift, employee):
-        f.db.get_value.return_value = "ATT-1"
+        f.db.get_value.return_value = SimpleNamespace(name="EMP", company="A", attendance_device_id="100")
+        f.db.get_values.return_value = ["ATT-1"]
         attendance = f.get_doc.return_value
         attendance.docstatus = 1
         attendance.status = "Present"

@@ -418,6 +418,31 @@ def _normalize_source(employee, attendance_date, shift_hint, record):
     return result
 
 
+def _lock_attendance_target(employee, attendance_date, employee_number, request_scope):
+    """Serialize sync writers even when the Attendance row does not exist yet.
+
+    The Employee row is a stable lock target across requests. Use a locking
+    read for Attendance as well, rather than a transaction's earlier snapshot.
+    A summary is not sufficient to choose between multiple active shifts.
+    """
+    current = frappe.db.get_value("Employee", employee,
+        ["name", "company", "attendance_device_id"], as_dict=True, for_update=True)
+    if not current:
+        frappe.throw("Employee no longer exists")
+    if request_scope:
+        if current.company != request_scope["company"] or str(current.attendance_device_id) != str(employee_number):
+            frappe.throw("Employee company or device ID changed during sync")
+    elif str(current.attendance_device_id) != str(employee_number) and current.name != str(employee_number):
+        frappe.throw("Employee device mapping changed during sync")
+
+    rows = frappe.db.get_values("Attendance", {
+        "employee": employee, "attendance_date": attendance_date, "docstatus": ["!=", 2],
+    }, "name", for_update=True, pluck=True, limit=2, order_by="name")
+    if len(rows) > 1:
+        frappe.throw("Multiple active Attendance records exist for this employee and day. Review the shift records before summary sync.")
+    return rows[0] if rows else None
+
+
 def _create_or_update_attendance(record: dict, request_id: str | None = None, request_scope=None) -> dict:
     employee_number = record.get("employeeNo")
     attendance_date = record.get("workDate")
@@ -447,13 +472,8 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None, re
     # Check employee access again at write time (including legacy uploads).
     frappe.has_permission("Employee", "read", doc=employee, throw=True)
 
-    # Cancelled Attendance rows are historical documents, never edit targets.
-    # ERPNext allows a replacement Attendance for the same day after cancellation.
-    existing_attendance = frappe.db.get_value(
-        "Attendance",
-        {"employee": employee, "attendance_date": attendance_date, "docstatus": ["!=", 2]},
-        "name",
-    )
+    # The lock also protects first creation against another AttSync request.
+    existing_attendance = _lock_attendance_target(employee, attendance_date, employee_number, request_scope)
 
     shift_type = _get_shift_type(record)
     clock_in = record.get("clockIn")
@@ -473,6 +493,14 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None, re
         if attendance.meta.has_field("atsync_record_id"):
             existing_record_id = attendance.get("atsync_record_id")
         owned_by_attsync = bool(record_id and existing_record_id and existing_record_id == record_id)
+        if existing_record_id and not owned_by_attsync:
+            return {
+                "status": "skipped",
+                "reason": "Conflicting device record identity for existing attendance; review the shift mapping.",
+                "attendance": attendance.name,
+                "employee": employee,
+                "recordId": record_id,
+            }
         if _should_protect_existing_attendance(existing_status, owned_by_attsync, attendance.get("leave_application")):
             return {
                 "status": "skipped",
@@ -655,6 +683,10 @@ def _process_attendance_records(payload: dict) -> dict:
             frappe.db.savepoint("atsync_record")
             try:
                 results.append(_create_or_update_attendance(record, request_id=request_id, request_scope=request_scope))
+            except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
+                # A deadlock can invalidate the whole database transaction.
+                # Let the outer handler roll it back and report the batch.
+                raise
             except Exception as exc:
                 frappe.db.rollback(save_point="atsync_record")
                 safe_record = record if isinstance(record, dict) else {}

@@ -1,4 +1,5 @@
 """Contract tests for the AttSync side of Phase 02A (isolated, no Bench DB)."""
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
@@ -69,7 +70,8 @@ class TestUpdateIntegration(TestCase):
     @patch("attsync.api.frappe")
     def test_update_reuses_hooks_and_preserves_explicit_zero(self, f, integrate, period,
                                                             status, shift, employee):
-        f.db.get_value.return_value = "ATT-1"
+        f.db.get_value.return_value = SimpleNamespace(name="EMP", company="A", attendance_device_id="100")
+        f.db.get_values.return_value = ["ATT-1"]
         f.get_doc.return_value = self.doc
         f.get_hooks.return_value = []
         f.get_installed_apps.return_value = ["frappe", "attsync"]
@@ -93,7 +95,8 @@ class TestUpdateIntegration(TestCase):
     @patch("attsync.api._run_attendance_integrations")
     @patch("attsync.api.frappe")
     def test_closed_period_has_no_mutation(self, f, integrate, period, shift, employee):
-        f.db.get_value.return_value = "ATT-1"
+        f.db.get_value.return_value = SimpleNamespace(name="EMP", company="A", attendance_device_id="100")
+        f.db.get_values.return_value = ["ATT-1"]
         f.get_doc.return_value = self.doc
         f.get_hooks.return_value = []
         f.get_installed_apps.return_value = ["frappe", "attsync"]

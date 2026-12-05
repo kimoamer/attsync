@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
@@ -168,7 +169,8 @@ class TestCancelledAttendanceRecovery(TestCase):
     def test_lookup_excludes_cancelled_document(
         self, _shift, _indicators, _derive, _holiday, frappe_mock, _employee, _period
     ):
-        frappe_mock.db.get_value.return_value = None
+        frappe_mock.db.get_value.return_value = SimpleNamespace(name="EMP-001", company="A", attendance_device_id="1001")
+        frappe_mock.db.get_values.return_value = []
         frappe_mock.get_hooks.return_value = []
         frappe_mock.get_installed_apps.return_value = ["frappe", "attsync"]
         attendance = MagicMock()
@@ -183,7 +185,7 @@ class TestCancelledAttendanceRecovery(TestCase):
 
         self.assertEqual(result["status"], "created")
         self.assertEqual(
-            frappe_mock.db.get_value.call_args.args[1]["docstatus"],
+            frappe_mock.db.get_values.call_args.args[1]["docstatus"],
             ["!=", 2],
         )
         attendance.insert.assert_called_once()
