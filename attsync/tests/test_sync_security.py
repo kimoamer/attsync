@@ -32,13 +32,19 @@ class TestSyncAuthorization(TestCase):
     @patch("attsync.api.frappe")
     def test_claim_ignores_inaccessible_requests(self, f):
         f.get_list.return_value = ["OTHER", "MINE"]
-        f.get_doc.side_effect = [SimpleNamespace(company="B"), MagicMock(company="A"),
-                                MagicMock(company="A", employees=[], from_date="2026-12-01",
-                                          to_date="2026-12-05")]
+        claimed = MagicMock(company="A", employees=[], from_date="2026-12-01", to_date="2026-12-05")
+        def update(values):
+            for k, v in values.items():
+                setattr(claimed, k, v)
+        claimed.update.side_effect = update
+        f.session.user = "zk-a@example.test"
+        f.get_doc.side_effect = [SimpleNamespace(company="B"), MagicMock(company="A"), claimed]
         f.has_permission.side_effect = [False, True, True, True]
         f.db.sql.return_value = [{"name": "MINE"}]
         result = api._claim_next_sync_request()
         self.assertEqual(result.status, "In Progress")
+        self.assertEqual(result.claimed_by, "zk-a@example.test")
+        result.save.assert_not_called()
         f.db.sql.assert_called_once()
         self.assertEqual(f.db.sql.call_args.args[1], ("MINE",))
         result.check_permission.assert_called_once_with("write")

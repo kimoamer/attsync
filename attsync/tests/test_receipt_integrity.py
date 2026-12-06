@@ -36,6 +36,8 @@ class TestReceiptIntegrity(TestCase):
     @patch("attsync.api._require_request_access")
     def test_terminal_worker_replay_does_not_write_attendance(self, access, f):
         records = [{"employeeNo": "1"}]
+        access.return_value.status = "Completed"
+        access.return_value.get.return_value = None
         f.db.get_value.return_value = SimpleNamespace(
             status="Completed", payload_digest=api._batch_digest(records), records_received=1)
         result = api._process_attendance_records({"requestId": "REQ", "batchId": "B", "records": records})

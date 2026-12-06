@@ -16,11 +16,26 @@ def _require_sync_access():
     frappe.has_permission(REQUEST_DOCTYPE, "write", throw=True)
 
 
-def _require_request_access(request_id):
-    request = frappe.get_doc(REQUEST_DOCTYPE, request_id)
+def _require_request_access(request_id, *, lock=False):
+    request = frappe.get_doc(REQUEST_DOCTYPE, request_id, for_update=lock)
     request.check_permission("write")
     frappe.has_permission("Company", "read", doc=request.company, throw=True)
     return request
+
+
+def _require_claim_owner(request, *, status_only=False):
+    """Bind claims to an authenticated service identity, not a client payload."""
+    owner = request.get("claimed_by")
+    if owner and owner != frappe.session.user:
+        frappe.throw("This sync request belongs to another authenticated client. Use its original API user.")
+    if not owner:
+        # Old terminal receipts are still readable; never invent an owner for
+        # an in-flight legacy claim. Drain old workers before this migration.
+        if request.status in {"Completed", "Partial", "Failed"}:
+            return
+        if status_only and request.status == "Ready":
+            return
+        frappe.throw("This sync request has no authenticated claim. Claim it first or ask HR to review/reset the legacy request.")
 
 
 def _request_scope(request):
@@ -120,7 +135,8 @@ def sync_attendance_records(data: dict | str | None = None) -> dict:
     payload = _get_payload(data)
     request_id = payload.get("requestId") or payload.get("request_id")
     if request_id:
-        _require_request_access(request_id)
+        request = _require_request_access(request_id, lock=True)
+        _require_claim_owner(request, status_only=bool(payload.get("statusOnly")))
 
     if payload.get("statusOnly"):
         if not request_id:
@@ -252,13 +268,16 @@ def _claim_next_sync_request():
         )
         if not rows:
             continue
-        request_doc = _require_request_access(name)
+        request_doc = _require_request_access(name, lock=True)
         _request_scope(request_doc)
-        request_doc.status = "In Progress"
-        request_doc.claimed_at = now_datetime()
-        request_doc.last_sync_attempt = now_datetime()
-        request_doc.last_error = None
-        request_doc.save()
+        values = {
+            "status": "In Progress", "claimed_by": frappe.session.user,
+            "claimed_at": now_datetime(), "last_sync_attempt": now_datetime(),
+            "last_error": None,
+        }
+        # Do not rewrite the selected employees or child batch rows.
+        frappe.db.set_value(REQUEST_DOCTYPE, name, values, update_modified=False)
+        request_doc.update(values)
         frappe.local.flags.commit = True
         return request_doc
     return None
@@ -283,7 +302,7 @@ def _validate_request_for_upload(request_id: str) -> None:
         frappe.throw(f"Attendance Sync Request {request_id} does not exist")
 
     status = frappe.db.get_value(REQUEST_DOCTYPE, request_id, "status")
-    if status not in {"Ready", "In Progress"}:
+    if status != "In Progress":
         frappe.throw(f"Attendance Sync Request {request_id} is not open for upload (status: {status})")
 
 
@@ -306,7 +325,7 @@ def _finalize_sync_request(payload: dict, request_id: str | None) -> dict:
             REQUEST_DOCTYPE,
             request_id,
             {
-                "status": "Ready", "claimed_at": None, "last_sync_attempt": now_datetime(),
+                "status": "Ready", "claimed_by": None, "claimed_at": None, "last_sync_attempt": now_datetime(),
                 "finalize_received": 0, "expected_batches": 0, "last_error": None,
             },
             update_modified=False,
@@ -456,7 +475,7 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None, re
 
     if request_id:
         if request_scope is None:
-            request_scope = _request_scope(_require_request_access(request_id))
+            request_scope = _request_scope(request_doc)
         employee = _resolve_request_employee(request_scope, employee_number, attendance_date)
     else:
         employee = _get_employee_by_number(employee_number)
@@ -656,10 +675,9 @@ def _process_attendance_records(payload: dict) -> dict:
         _require_sync_access()
         request_scope = None
         if request_id:
-            _require_request_access(request_id)
-            # Serialize workers for one request, including counters and final
-            # status. No early commit: a replay cannot race the first worker.
-            frappe.get_doc(REQUEST_DOCTYPE, request_id, for_update=True)
+            # Frappe v15 runs the worker as the enqueuing API user.
+            request_doc = _require_request_access(request_id, lock=True)
+            _require_claim_owner(request_doc)
             if not batch_id:
                 frappe.throw("Batch ID is required")
             batch = frappe.db.get_value(
