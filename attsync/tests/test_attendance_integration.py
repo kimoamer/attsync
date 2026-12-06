@@ -61,6 +61,7 @@ class TestUpdateIntegration(TestCase):
         self.doc.meta.has_field.return_value = True
         fields = {"atsync_record_id": "R1", "shift": "DAY", "leave_application": None}
         self.doc.get.side_effect = fields.get
+        self.doc.set.side_effect = lambda field, value: fields.__setitem__(field, value)
 
     @patch("attsync.api._get_employee_by_number", return_value="EMP")
     @patch("attsync.api._get_shift_type", return_value=None)

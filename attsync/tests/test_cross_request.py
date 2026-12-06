@@ -53,3 +53,30 @@ class TestCrossRequest(TestCase):
         doc.set.assert_not_called()
         doc.save.assert_not_called()
         normalize.assert_not_called()
+
+
+    @patch("attsync.api._require_request_access")
+    @patch("attsync.api._require_claim_owner")
+    @patch("attsync.api._validate_request_for_upload")
+    @patch("attsync.api._request_scope")
+    @patch("attsync.api._resolve_request_employee", return_value=None)
+    def test_direct_request_scope_uses_locked_saved_claim(self, employee, scope, validate, owner, access):
+        result = api._create_or_update_attendance({"employeeNo": "100", "workDate": "2026-12-01"}, "REQ")
+        access.assert_called_once_with("REQ", lock=True)
+        owner.assert_called_once_with(access.return_value)
+        validate.assert_called_once_with("REQ")
+        scope.assert_called_once_with(access.return_value)
+        self.assertEqual(result["reason"], "Employee not found")
+
+    def test_unchanged_is_a_successful_record_result(self):
+        self.assertTrue(api._is_successful_record_result({"status": "unchanged"}))
+
+    def test_standalone_state_normalizes_persisted_values(self):
+        class Row(dict):
+            meta = SimpleNamespace(has_field=lambda name: True)
+        before = Row(status="Present", shift="DAY", in_time="2026-12-01 08:00:00",
+                     late_entry=0, early_entry=None, exception="", atsync_record_id="R")
+        after = Row(before, late_entry=False, early_entry=0, exception=None)
+        self.assertEqual(api._standalone_state(before), api._standalone_state(after))
+        after["in_time"] = "2026-12-01 08:01:00"
+        self.assertNotEqual(api._standalone_state(before), api._standalone_state(after))

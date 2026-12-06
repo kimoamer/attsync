@@ -475,6 +475,9 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None, re
 
     if request_id:
         if request_scope is None:
+            request_doc = _require_request_access(request_id, lock=True)
+            _require_claim_owner(request_doc)
+            _validate_request_for_upload(request_id)
             request_scope = _request_scope(request_doc)
         employee = _resolve_request_employee(request_scope, employee_number, attendance_date)
     else:
@@ -576,6 +579,8 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None, re
         if request_scope:
             attendance.company = request_scope["company"]
 
+    original_state = _standalone_state(attendance) if status == "updated" and attendance.docstatus == 1 and record_id and normalized is None and not (frappe.get_hooks("attsync_attendance_integration") or []) else None
+
     _set_if_field(attendance, "status", base_status)
     _set_if_field(attendance, "shift", shift_type)
     _set_if_field(attendance, "in_time", _get_datetime_value(clock_in), allow_empty=True)
@@ -622,6 +627,12 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None, re
         }
     )
 
+    # A policy integration must still run: identical punches alone do not
+    # prove identical HRIS policy or payroll effects.
+    if original_state is not None and original_state == _standalone_state(attendance):
+        return {"status": "unchanged", "attendance": attendance.name,
+                "employee": employee, "employeeNo": employee_number, "recordId": record_id}
+
     # Normal document create/write/submit permissions remain in force.
     if status == "created":
         attendance.check_permission("create")
@@ -644,6 +655,28 @@ def _create_or_update_attendance(record: dict, request_id: str | None = None, re
         "employeeNo": employee_number,
         "recordId": record_id,
     }
+
+
+def _standalone_state(doc):
+    """Only fields the standalone importer can change, normalized by type."""
+    numeric = {"late_entry", "early_exit", "late_entry_in_minutes",
+               "early_exit_in_minutes", "overtime_in_minutes"}
+    fields = ("status", "shift", "in_time", "out_time", "late_entry",
+              "early_exit", "late_entry_in_minutes", "early_exit_in_minutes",
+              "in_status", "out_status", "exception", "overtime_in_minutes", "atsync_record_id")
+    state = {}
+    for field in fields:
+        if not doc.meta.has_field(field):
+            continue
+        value = doc.get(field)
+        if field in numeric:
+            value = flt(value)
+        elif field in ("in_time", "out_time"):
+            value = get_datetime(value) if value else None
+        else:
+            value = str(value) if value not in (None, "") else None
+        state[field] = value
+    return state
 
 
 def _run_attendance_integrations(attendance, context, event):
@@ -692,7 +725,7 @@ def _process_attendance_records(payload: dict) -> dict:
             if batch.status in {"Completed", "Partial", "Failed"}:
                 return {"batchId": batch_id, "results": [], "duplicate": True}
             _validate_request_for_upload(request_id)
-            request_scope = _request_scope(_require_request_access(request_id))
+            request_scope = _request_scope(request_doc)
             authorized_batch = True
             _set_batch_status(request_id, batch_id, "Processing")
         for record in records:
@@ -840,7 +873,7 @@ def _record_batch_failure(request_id: str, batch_id: str, employee_numbers: list
 
 
 def _is_successful_record_result(result: dict) -> bool:
-    if result.get("status") in {"created", "updated"}:
+    if result.get("status") in {"created", "updated", "unchanged"}:
         return True
     if result.get("status") != "skipped":
         return False
