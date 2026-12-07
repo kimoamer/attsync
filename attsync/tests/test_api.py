@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
@@ -154,6 +155,7 @@ class TestAttendanceIndicators(TestCase):
 
 
 class TestCancelledAttendanceRecovery(TestCase):
+    @patch("attsync.api._require_open_period")
     @patch("attsync.api._get_employee_by_number", return_value="EMP-001")
     @patch("attsync.api.frappe")
     @patch("attsync.api._is_holiday_for_employee", return_value=False)
@@ -165,9 +167,12 @@ class TestCancelledAttendanceRecovery(TestCase):
     })
     @patch("attsync.api._get_shift_type", return_value=None)
     def test_lookup_excludes_cancelled_document(
-        self, _shift, _indicators, _derive, _holiday, frappe_mock, _employee
+        self, _shift, _indicators, _derive, _holiday, frappe_mock, _employee, _period
     ):
-        frappe_mock.db.get_value.return_value = None
+        frappe_mock.db.get_value.return_value = SimpleNamespace(name="EMP-001", company="A", attendance_device_id="1001")
+        frappe_mock.db.get_values.return_value = []
+        frappe_mock.get_hooks.return_value = []
+        frappe_mock.get_installed_apps.return_value = ["frappe", "attsync"]
         attendance = MagicMock()
         attendance.name = "ATT-NEW"
         attendance.meta.has_field.return_value = False
@@ -180,7 +185,7 @@ class TestCancelledAttendanceRecovery(TestCase):
 
         self.assertEqual(result["status"], "created")
         self.assertEqual(
-            frappe_mock.db.get_value.call_args.args[1]["docstatus"],
+            frappe_mock.db.get_values.call_args.args[1]["docstatus"],
             ["!=", 2],
         )
         attendance.insert.assert_called_once()

@@ -10,7 +10,8 @@
   "records_synced",
   "records_failed",
   "job_id",
-  "error_message"
+  "error_message",
+  "payload_digest"
  ],
  "fields": [
   {
@@ -67,6 +68,14 @@
    "fieldtype": "Small Text",
    "label": "Error Message",
    "read_only": 1
+  },
+  {
+   "fieldname": "payload_digest",
+   "fieldtype": "Data",
+   "label": "Payload Digest",
+   "hidden": 1,
+   "read_only": 1,
+   "no_copy": 1
   }
  ],
  "istable": 1,
@@ -76,5 +85,6 @@
  "permissions": [],
  "sort_field": "modified",
  "sort_order": "DESC",
- "states": []
+ "states": [],
+ "modified": "2026-12-05 02:29:00.000000"
 }
